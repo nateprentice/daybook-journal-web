@@ -1,5 +1,14 @@
 (() => {
   let registration;
+  let installPrompt;
+  const installed = () => window.matchMedia('(display-mode: standalone)').matches ||
+    navigator.standalone === true;
+  window.addEventListener('beforeinstallprompt', event => {
+    event.preventDefault();
+    installPrompt = event;
+  });
+  window.addEventListener('appinstalled', () => { installPrompt = undefined; });
+
   async function worker() {
     if(!window.isSecureContext || !navigator.serviceWorker)throw new Error('Offline opening needs a supported secure browser.');
     const scope=new URL('.',document.baseURI);
@@ -19,6 +28,19 @@
     return selected;
   }
   window.daybookOffline=async action=>{
+    if (action === 'install') {
+      if (installed()) return JSON.stringify({install: 'installed'});
+      const prompt = installPrompt;
+      if (!prompt) return JSON.stringify({install: 'manual'});
+      installPrompt = undefined;
+      try {
+        await prompt.prompt();
+        const result = await prompt.userChoice;
+        return JSON.stringify({install: result.outcome});
+      } catch (_) {
+        return JSON.stringify({install: 'manual'});
+      }
+    }
     try {
       const target=await worker();
       const result=await new Promise((resolve,reject)=>{

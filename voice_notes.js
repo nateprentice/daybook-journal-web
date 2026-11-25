@@ -4,14 +4,26 @@
   let transcriptionProgress = '';
   // Resolve from this script so GitHub Pages subdirectory hosting also works.
   const workerUrl = new URL('transcription_worker.js?queue=3', document.currentScript?.src || document.baseURI);
-  const db = () => new Promise((resolve, reject) => {
-    const request = indexedDB.open(!window.daybookProfileId || window.daybookProfileId === 'original' ? 'daybook-voice' : `daybook-voice-${window.daybookProfileId}`, 1);
+  const maxClipBytes = 8 * 1024 * 1024;
+  const backupTypes = {m4a: 'audio/mp4', ogg: 'audio/ogg', webm: 'audio/webm'};
+
+  async function decodeClip(blob) {
+    const Context = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const context = new Context(1, 1, 16000);
+    const decoded = await context.decodeAudioData(await blob.arrayBuffer());
+    if (decoded.duration <= 0 || decoded.duration > 125) throw new Error('Unsupported audio duration');
+    return decoded;
+  }
+  const databaseName = () => !window.daybookProfileId || window.daybookProfileId === 'original'
+    ? 'daybook-voice' : `daybook-voice-${window.daybookProfileId}`;
+  const db = (name = databaseName()) => new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1);
     request.onupgradeneeded = () => request.result.createObjectStore('clips');
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
-  async function rawStorage(mode, id, value) {
-    const database = await db();
+  async function rawStorage(mode, id, value, name) {
+    const database = await db(name);
     try {
       return await new Promise((resolve, reject) => {
         const tx = database.transaction('clips', mode);
@@ -24,17 +36,18 @@
     } finally { database.close(); }
   }
   async function storage(mode, id, value) {
+    const name = databaseName();
     const cipher = window.daybookLocalCipher;
     if (cipher?.required()) {
-      if (mode === 'readwrite') return rawStorage(mode,id,await cipher.seal(value,id));
-      return cipher.open(await rawStorage(mode,id),id);
+      if (mode === 'readwrite') return rawStorage(mode,id,await cipher.seal(value,id),name);
+      return cipher.open(await rawStorage(mode,id,undefined,name),id);
     }
-    const stored = mode === 'readwrite' ? value : await rawStorage(mode,id);
+    const stored = mode === 'readwrite' ? value : await rawStorage(mode,id,undefined,name);
     if (stored?.daybookEncrypted) {
       if (!cipher) throw new Error('Reload Daybook to unlock this recording');
       return cipher.open(stored,id);
     }
-    return mode === 'readwrite' ? rawStorage(mode,id,value) : stored;
+    return mode === 'readwrite' ? rawStorage(mode,id,value,name) : stored;
   }
   async function migrateVaultAudio() {
     const original=window.daybookProfileId;
@@ -77,16 +90,16 @@
     if (navigator.onLine === false) return {state: 'waiting', offline: true, message: 'Waiting for a network connection.'};
     let samples;
     try {
-      const Context = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      const context = new Context(1, 1, 16000);
-      const decoded = await context.decodeAudioData(await blob.arrayBuffer());
-      if (decoded.duration > 125) throw new Error('Audio too long');
+      const decoded = await decodeClip(blob);
       samples = new Float32Array(decoded.length);
       for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
         const pcm = decoded.getChannelData(channel);
         for (let i = 0; i < samples.length; i++) samples[i] += pcm[i] / decoded.numberOfChannels;
       }
     } catch (_) { return {state: 'error', message: 'This browser cannot decode this recording. Try a supported browser on the original device or download the audio.'}; }
+    if (!samples.some(sample => Math.abs(sample) > 0.001)) {
+      return {state: 'error', message: 'This recording is silent or too quiet to transcribe. Your audio is kept. Try a new recording closer to the microphone.'};
+    }
     try {
       transcriptionWorker ||= new Worker(workerUrl, {type: 'module'});
       const result = await new Promise((resolve, reject) => {
@@ -95,9 +108,13 @@
           if (data.type === 'progress') transcriptionProgress = data.text;
           else {
             clearTimeout(timer);
-            resolve(data.type === 'result'
-              ? {state: 'complete', text: data.text}
-              : {state: data.retryable ? 'waiting' : 'error', message: data.text, detail: data.detail});
+            if (data.type === 'result') {
+              resolve(data.text.trim()
+                ? {state: 'complete', text: data.text}
+                : {state: 'error', message: 'No speech was recognized. Your audio is kept.'});
+            } else {
+              resolve({state: data.retryable ? 'waiting' : 'error', message: data.text, detail: data.detail});
+            }
           }
         };
         transcriptionWorker.onerror = () => { clearTimeout(timer); reject(new Error('Speech worker unavailable')); };
@@ -174,7 +191,7 @@
       if (s.recorder.state !== 'inactive') s.recorder.stop();
       await s.finished;
       const blob = new Blob(s.chunks, {type: s.recorder.mimeType});
-      if (!blob.size || blob.size > 8 * 1024 * 1024) throw new Error('Recording empty or too large');
+      if (!blob.size || blob.size > maxClipBytes) throw new Error('Recording empty or too large');
       const id = s.id ||= crypto.randomUUID();
       // Keep the session available for retry if IndexedDB cannot save.
       await storage('readwrite', id, blob);
@@ -189,6 +206,34 @@
       }
     } else if (action === 'pause') {
       player?.pause();
+    } else if (action === 'restoreAudio') {
+      const id = args.id;
+      const origin = databaseName();
+      const extension = typeof args.name === 'string' ? args.name.split('.').pop()?.toLowerCase() : '';
+      const matches = typeof id === 'string' && /^[a-zA-Z0-9_-]+$/.test(id) &&
+        Object.hasOwn(backupTypes, extension) && args.name === `Daybook-audio-${id}.${extension}`;
+      if (!matches) return JSON.stringify({state: 'wrongFile'});
+      const restore = async () => {
+        if (databaseName() !== origin) return {state: 'journalChanged'};
+        if (await storage('readonly', id)) return {state: 'alreadyPresent'};
+        if (typeof args.base64 !== 'string' || args.base64.length > Math.ceil(maxClipBytes / 3) * 4) {
+          return {state: 'invalidAudio'};
+        }
+        let blob;
+        try {
+          const bytes = Uint8Array.from(atob(args.base64), char => char.charCodeAt(0));
+          if (!bytes.length || bytes.length > maxClipBytes) return {state: 'invalidAudio'};
+          blob = new Blob([bytes], {type: backupTypes[extension]});
+          await decodeClip(blob);
+        } catch (_) { return {state: 'invalidAudio'}; }
+        if (databaseName() !== origin) return {state: 'journalChanged'};
+        await storage('readwrite', id, blob);
+        return {state: 'restored'};
+      };
+      const outcome = navigator.locks
+        ? await navigator.locks.request(`daybook-audio-restore-${id}`, {mode: 'exclusive'}, restore)
+        : await restore();
+      return JSON.stringify(outcome);
     } else if (action === 'play' || action === 'download') {
       const blob = await storage('readonly', args.id);
       if (!blob) throw new Error('Recording exists only on the original device');
