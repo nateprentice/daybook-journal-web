@@ -2,7 +2,7 @@ name: Publish Daybook website
 on:
   push:
     branches: [main]
-    paths: [index.html, flutter_bootstrap.js, site.zip, google_auth.js, vault_bridge.js, voice_notes.js, offline.js, daybook_offline_sw.js, transcription_worker.js, 'offline-assets.*', main.dart.js.gz, .github/workflows/deploy.yml]
+    paths: [tasks-copy.html, index.html, flutter_bootstrap.js, site.zip, google_auth.js, vault_bridge.js, voice_notes.js, offline.js, daybook_offline_sw.js, transcription_worker.js, 'offline-assets.*', main.dart.js.gz, .github/workflows/deploy.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,6 +32,7 @@ jobs:
           sha256sum -c offline-assets.sha256
           unzip -oq offline-assets.zip -d website
           cp index.html flutter_bootstrap.js daybook_offline_sw.js website/
+          cp tasks-copy.html website/
           cp google_auth.js vault_bridge.js voice_notes.js offline.js transcription_worker.js website/
           gzip -dc main.dart.js.gz > website/main.dart.js
           test -f website/canvaskit/canvaskit.wasm
