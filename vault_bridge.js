@@ -28,10 +28,18 @@
   window.daybookVault = async (action,json) => {
     try {
       const args = JSON.parse(json);
-      if (['plainSet','plainCompareSet','plainRemove','plainClear'].includes(action)) {
+      if (['plainSet','plainCompareSet','plainCompact','plainRemove','plainClear'].includes(action)) {
         const write=()=>{
           if(localStorage.getItem('flutter.daybook.vault.v1'))throw new Error('Encryption is active. Reopen Daybook to unlock.');
-          if (action === 'plainCompareSet') {
+          if (action === 'plainCompact') {
+            const allowed = /^flutter\.daybook\.(?:profile\.[a-zA-Z0-9_-]+\.)?(?:v1|googleSync\.v1|(?:conflictBackup|accountMergeBackup)\.[a-zA-Z0-9_-]+)$/.test(args.key);
+            const current = JSON.parse(localStorage.getItem(args.key) ?? 'null');
+            if (!allowed || current !== args.expected || typeof args.value !== 'string' ||
+                args.value.length >= current.length) {
+              throw new Error('Stored data changed before compression.');
+            }
+            localStorage.setItem(args.key, JSON.stringify(args.value));
+          } else if (action === 'plainCompareSet') {
             const active = JSON.parse(localStorage.getItem('flutter.daybook.activeProfile') ?? 'null') ?? 'original';
             const current = JSON.parse(localStorage.getItem(args.key) ?? 'null');
             if (active !== args.profileId || current !== args.expected) {
